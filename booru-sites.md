@@ -73,7 +73,7 @@
 | IMHentai `imhentai.xxx` | внутренний JSON, за Cloudflare | cookie `cf_clearance` | |
 | Hanime.tv | `https://api.hanime.tv/v8/...` | cookie сессии (нестабильно, без гарантий) | видео |
 | MangaDex `api.mangadex.org` | `GET /manga?title=...` | публично; OAuth для личных списков | официальный API |
-| Scrolller `scrolller.com` | `POST https://api.scrolller.com/graphql` | не нужна (нужен браузерный UA) | жив ✅, GraphQL |
+| Scrolller `scrolller.com` | `POST https://api.scrolller.com/graphql` | не нужна (нужен браузерный UA) | жив ✅, GraphQL; **исключён из бота 2026-10-28** — реальные фото, не рисованный контент |
 
 ## 7. Только куки (официального API нет — логинишься в браузере, вытаскиваешь cookie)
 
@@ -136,6 +136,8 @@ AI-контент не индексируется (владелец, 2026-10-10)
 
 **rule34.world** — не gelbooru: свой Angular-SPA API. Поиск `POST https://rule34.world/api/v2/post/search/root` с телом `{"includeTags":["1girl"],"take":100}` (+ `cursor` из ответа для следующих страниц, курсор — **строка**, числом API отвечает 400; сервер берёт максимум 3 тега, неизвестные теги молча игнорирует). Элементы выдачи без тегов и ссылок — только id/width/height/type (0=картинка, 1=видео); ссылки собираются по шаблону CDN `https://rule34storage.b-cdn.net/posts/<id/1000 целым>/<id>/<id>.pic.jpg` (картинка), `.pic256.jpg` (превью), `.mov.mp4` (видео; его миниатюра — `.mov256.mp4`). ⚠️ 2026-10-10 вечер: прежний шаблон `/posts/<id>/1000/<id>...` (число 1000 в пути) умер — все 2485 постов в БД с мёртвыми URL; Типы файлов из кода фронта: Pic=10, PicThumbnail=11, Mov=100, Mov720=113 и т.д. Теги постов = теги запроса (как wallhaven); полные теги отдаёт только одиночный `GET /api/v2/post/<id>` (он же — эхо-проверка), размера файла нет нигде (доступен только HEAD'ом по CDN-URL).
 
+**Реал не индексируется (владелец, 2026-10-28):** бот — только рисованный контент. scrolller.com исключён из SITES (reddit-фото; 448 постов вычищено из БД разовой зачисткой, временный эндпоинт `purgereal.js` после выполнения удалён — деструктивные эндпоинты в общем доступе недопустимы, см. комментарий dev.js); wallhaven ищет только `categories=010` (аниме; старые general/people-посты вычищены, 294 шт). Теги реала режет REAL_TAGS/isRealTag в crawl.js. 3d сознательно НЕ режется — 3D-рендеры реалистичным не считаются. AI-фильтр (выше) продолжает действовать поверх.
+
 **Особенности поиска 2026-10-10:** konachan.com не ищет по тегам с цифры в начале (`1girl` пусто, хотя тег есть с count=307) — их баг, остальные теги работают; yande.re вычистил теги `1girl`/`girl` из корпуса (пусто и в tag.json); mspabooru жив, но корпуса тегов гомстаковские (`1girl` → 0); XML у paheal в одинарных кавычках, у tbib — в двойных (парсер xmlAttrs ест оба).
 
 **Не добавлены (проверено 2026-10-10):** e926 — 403 на egress Telegram (с прокси работает); hypnohub — dapi отдаёт 0 на любой тег после переезда движка; twibooru — сайт жив, API закрыт (все /api/* → 404); rule34hentai.net — 403 Cloudflare с любых наших IP; sankaku — токен из booru_tokens.json истёк + capi-v2 банит IP прокси (нужен свежий логин браузером).
@@ -182,6 +184,7 @@ AI-контент не индексируется (владелец, 2026-10-10)
 | **scrolller** `scrolller.com` | `scrolller` | 900 | Живой GraphQL-путь — `POST https://api.scrolller.com/admin` (`/graphql` → 301). Тег → `searchSubreddits` → 4 саба → `getSubreddit`. Медиа: `mediaSources[]`; JPEG (images.scrolller.com) / MP4 (octa.scrolller.com). Хотлинк 200 без Referer. Боорного тега нет — маппинг на имя сабреддита. | нет |
 | **FurAffinity** `furaffinity.net` | `furaffinity` | 900 | API нет — HTML-поиск (`<figure id="sid-<id>">`, `data-tags`). Файлы/превью `t./d.furaffinity.net` — 200 без Referer и без кук. perpage ≤48. Анонимно — general/questionable, adult скрыт. | не нужны |
 | **DeviantArt** `deviantart.com` | `deviantart` | 900 | OAuth2 app-токен (client_credentials, 1 ч, кэш в модуле). `/browse/tags?tag=` принимает **ровно один** тег (мульти → 400). `content.src` — подписанный CDN-URL, хотлинк 200 без Referer (без токена 401). | `keys.js → deviantart` |
+| **e-shuushuu** `e-shuushuu.net` | `eshuushuu` | 900 | API v1 (FastAPI). Тег не резолвится из URL-параметра листинга: имя ищется через `/api/v1/search?q=<тег пробелами>` (строго equal-title, иначе фолбэк на «весь корпус» 1.09М), затем `/api/v1/tags/<tag_id>/images?page=&per_page=` (≤50). В листинге **тегов нет** — они только в `/api/v1/images/<id>`, поэтому деталь тянется пачкой по 10; без неё пост не находится по своим тегам. CDN `fullsize`/`large`/`medium` — хотлинк 200 без Referer. Свой словарь: `1girl` отсутствует, есть `long hair`, персонажи, серии. | нет |
 
 ### Отклонено (проверено живьём)
 
