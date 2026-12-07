@@ -57,11 +57,15 @@ export const SITES = {
   // itaku — арт-платформа (required_tags); scrolller — reddit-аггрегатор (GraphQL, тег→сабреддит).
   'nhentai.net':        { cd: 120, fmt: 'nhentai',    base: 'https://nhentai.net' },
   'e-hentai.org':       { cd: 600, fmt: 'ehentai',    base: 'https://e-hentai.org' },
+  // e-shuushuu — старый курируемый боору-подобный архив (1.09М картинок, API v1).
+  // Свой словарь тегов: «1girl» там нет, зато есть «long hair», персонажи и серии.
+  'e-shuushuu.net':     { cd: 900, fmt: 'eshuushuu',  base: 'https://e-shuushuu.net' },
   'itaku.ee':           { cd: 300, fmt: 'itaku',      base: 'https://itaku.ee' },
-  'scrolller.com':      { cd: 900, fmt: 'scrolller',  base: 'https://api.scrolller.com/admin' },
+  // scrolller.com исключён (владелец, 2026-10-28): reddit-аггрегатор, выдача почти
+  // целиком реальные фото — не рисованный контент. Фетчер оставлен на случай возврата.
 };
 
-const CAP = { danbooru: 200, e621: 320, dapi: 1000, moebooru: 100, wallhaven: 64, r34world: 100, shimmie: 100, philomena: 50, furaffinity: 48, deviantart: 48, nhentai: 25, ehentai: 25, itaku: 15, scrolller: 60 };
+const CAP = { danbooru: 200, e621: 320, dapi: 1000, moebooru: 100, wallhaven: 64, r34world: 100, shimmie: 100, philomena: 50, furaffinity: 48, deviantart: 48, nhentai: 25, ehentai: 25, eshuushuu: 50, itaku: 15, scrolller: 60 };
 
 // AI-генерация не индексируется вовсе (владелец, 2026-10-10). Зонтичные теги
 // боору («ai generated», «ai-generated», «ai_generated» — разделители нормализуем)
@@ -75,6 +79,17 @@ const AI_TAGS = new Set([
   'stable_diffusion', 'novelai', 'nai_diffusion', 'midjourney', 'dall_e', 'civitai',
 ]);
 const isAiTag = (t) => AI_TAGS.has(String(t).toLowerCase().replace(/[\s-]+/g, '_'));
+
+// Реалистичный контент не индексируется вовсе (владелец, 2026-10-28): бот —
+// только рисованный. Режем по тегам фото/реала. 3d здесь НЕТ намеренно:
+// 3D-рендеры владелец реалистичным не считает. Дополнять по образцу AI_TAGS.
+const REAL_TAGS = new Set([
+  'photo', 'photos', 'photograph', 'photorealistic', 'photorealism',
+  'realistic', 'realism', 'real_life', 'real_life_insert',
+  'real_people', 'real_person', 'real', 'cosplay',
+  'celebrity', 'fake_celebrity', 'celebrity_fake',
+]);
+const isRealTag = (t) => REAL_TAGS.has(String(t).toLowerCase().replace(/[\s-]+/g, '_'));
 
 function extOf(url) {
   return (String(url).match(/\.([a-z0-9]+)(?:\?|$)/i)?.[1] ?? 'jpg').toLowerCase();
@@ -193,7 +208,9 @@ export const fetchers = {
     })).filter(Boolean);
   },
   async wallhaven(cfg, tags, limit, page) {
-    const j = await getJson(`${cfg.base}/api/v1/search?q=${encodeURIComponent(tags)}&categories=111&purity=111&apikey=${cfg.auth.apiKey}&limit=${Math.min(limit, CAP.wallhaven)}&page=${page}`);
+    // categories=010 — только аниме-категория (владелец, 2026-10-28): general/people —
+    // фотореалистичные обои и реальные люди, бот собирает рисованный контент.
+    const j = await getJson(`${cfg.base}/api/v1/search?q=${encodeURIComponent(tags)}&categories=010&purity=111&apikey=${cfg.auth.apiKey}&limit=${Math.min(limit, CAP.wallhaven)}&page=${page}`);
     return (j?.data ?? []).map((p) => p.path && ({
       remoteId: p.id, fileUrl: p.path, thumbUrl: p.thumbs?.small,
       fileExt: extOf(p.path), width: p.dimension_x, height: p.dimension_y,
@@ -405,6 +422,48 @@ export const fetchers = {
       tags: (g.tags ?? []).map((t) => String(t).replace(/^[a-z]+:/, '').replace(/\s+/g, '_')),
     }));
   },
+  async eshuushuu(cfg, tags, limit, page) {
+    // API v1 (FastAPI): имя тега ищется через /api/v1/search?q= и только ПРОБЕЛАМИ
+    // («hatsune miku», не hatsune_miku), затем /api/v1/tags/<id>/images?page=&per_page=.
+    // Листинг без тега отдаёт весь корпус (1.09М) — поэтому строго exact-title резолв,
+    // не нашли тег из запроса ⇒ пусто. Боорных счётных тегов («1girl») в словаре нет,
+    // зато есть темы, персонажи и серии. CDN (fullsize/large/medium) хотлинкается без Referer.
+    const norm = (v) => String(v).toLowerCase().replace(/[\s_]+/g, ' ').trim();
+    let tagId = null;
+    for (const w of tags.split(' ').filter(Boolean).slice(0, 3)) {
+      const s = await getJson(`${cfg.base}/api/v1/search?q=${encodeURIComponent(w.replace(/_/g, ' '))}`);
+      const hit = (s?.hits ?? []).find((h) => norm(h.title) === norm(w));
+      if (hit) { tagId = hit.tag_id; break; }
+    }
+    if (!tagId) return [];
+    const j = await getJson(`${cfg.base}/api/v1/tags/${tagId}/images?page=${page}&per_page=${Math.min(limit, CAP.eshuushuu)}`);
+    // В листинге тегов нет — они только в детальном ответе /images/<id>. Тянем пачкой
+    // (10 в полёте): без них пост не находится по своим тегам, а фильтры AI/реала нечего
+    // проверять. Сбой детали не роняет пост — он уйдёт с тегами запроса, как у rule34.world.
+    const list = (j?.images ?? []).filter((p) => p?.url);
+    const out = [];
+    for (let i = 0; i < list.length; i += 10) {
+      const chunk = list.slice(i, i + 10);
+      const details = await Promise.all(chunk.map((p) => getJson(`${cfg.base}/api/v1/images/${p.image_id}`).catch(() => null)));
+      chunk.forEach((p, k) => {
+        const d = details[k];
+        // large-копия — когда оригинал вылезает за лимит фото ТГ (5 МБ); размер тогда
+        // неизвестен (у производной копии он другой) — NULL проходит фильтр PLAYABLE.
+        const full = !(p.filesize > 4600000 && p.large);
+        out.push({
+          remoteId: p.image_id,
+          fileUrl: full ? p.url : (p.large_url || p.url),
+          thumbUrl: p.thumbnail_url,
+          fileExt: p.ext || extOf(p.url),
+          width: p.width, height: p.height,
+          size: full ? p.filesize : null,
+          hash: p.md5_hash,
+          tags: (d?.tags ?? []).map((t) => String(t.title).replace(/\s+/g, '_')),
+        });
+      });
+    }
+    return out;
+  },
   async itaku(cfg, tags, limit, page) {
     // /api/posts/ — DRF cursor-пагинация: limit и page API игнорит (всегда 15 строк);
     // реальный фильтр тегов — required_tags (AND, повторяемый), а tags= сайт молча игнорит
@@ -502,7 +561,7 @@ export default async function crawl({ tags, limit = 100, sites, page = 1, collec
           const own = p.tags.filter(Boolean);
           return { ...p, tags: own.length ? own : q };
         })
-        .filter((p) => p.tags.length && !p.tags.some(isAiTag));
+        .filter((p) => p.tags.length && !p.tags.some(isAiTag) && !p.tags.some(isRealTag));
       return { site, posts };
     } catch (e) {
       // в message может прилететь полный URL с api_key — query режем
